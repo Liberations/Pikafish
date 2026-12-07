@@ -1481,15 +1481,22 @@ Value Position::detect_sky_cycle(int d, int ply) {
 
     // Preserve an untouched rollback snapshot. The normal path classifies only the exact
     // repetition cycle; only the ambiguous Sky branches pay for older history.
+    // The deep walk can never look further back than the repetition window and the
+    // 128-ply identity horizon, so only that slice of the ring buffer is replicated.
+    const int historyDepth = std::min<int>(start->repWindow, 128);
     Position deepRollback;
     std::memcpy((void*) &deepRollback, (const void*) this, offsetof(Position, filter));
     std::memcpy((void*) deepRollback.idBoard, (const void*) idBoard, sizeof(idBoard));
     // The repetition history lives in an in-object ring buffer that the prefix copy
-    // above does not cover (stateIdx/st/stateInfos all follow `filter`): replicate it
-    // and re-point the copy's st at its own buffer so the rollback is fully private.
+    // above does not cover (stateIdx/st/stateInfos all follow `filter`): replicate the
+    // reachable window and re-point the copy's st at its own buffer so the rollback is
+    // fully private.
     deepRollback.stateIdx = stateIdx;
-    std::memcpy((void*) deepRollback.stateInfos, (const void*) stateInfos,
-                sizeof(stateInfos));
+    for (int k = 0; k <= std::max(d, historyDepth); ++k)
+    {
+        const int idx = (int(stateIdx) - k) & (MAX_HIST - 1);
+        deepRollback.stateInfos[idx] = stateInfos[idx];
+    }
     deepRollback.st = &deepRollback.stateInfos[deepRollback.stateIdx];
 
     set_sky_info(d);
@@ -1512,7 +1519,6 @@ Value Position::detect_sky_cycle(int d, int ply) {
     auto ensure_deep_history = [&]() -> const std::vector<const StateInfo*>& {
         if (!deepQ.empty())
             return deepQ;
-        const int historyDepth = std::min<int>(start->repWindow, 128);
         deepRollback.set_sky_info(std::max(d, historyDepth));
         deepQ.reserve(historyDepth);
         // The deep walk reads the sky info filled by deepRollback's own rollback,
@@ -1892,12 +1898,20 @@ bool Position::rule_judge(Value& result, int ply) {
                         memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
                         memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
                         // The repetition history lives in an in-object ring buffer that the
-                        // prefix copy does not cover (stateIdx/st/stateInfos follow `filter`):
-                        // replicate it and re-point the copy's st so the rollback walks a
-                        // fully private state chain.
+                        // prefix copy does not cover (stateIdx/st/stateInfos follow `filter`).
+                        // Only the window the detectors actually walk needs to be replicated:
+                        // detect_chases reads `i` states, while detect_sky_cycle may also walk
+                        // up to 128 plies of identity history.
+                        const int keepCount =
+                          RuleConfig::repetitionRule == RR::SKY
+                            ? std::max(i, std::min<int>(st->repWindow, 128)) + 1
+                            : i + 1;
                         rollback.stateIdx = stateIdx;
-                        memcpy((void*) rollback.stateInfos, (const void*) stateInfos,
-                               sizeof(stateInfos));
+                        for (int k = 0; k < keepCount; ++k)
+                        {
+                            const int idx = (int(stateIdx) - k) & (MAX_HIST - 1);
+                            rollback.stateInfos[idx] = stateInfos[idx];
+                        }
                         rollback.st = &rollback.stateInfos[rollback.stateIdx];
                         result = RuleConfig::repetitionRule == RR::SKY
                                ? rollback.detect_sky_cycle(i, ply)
