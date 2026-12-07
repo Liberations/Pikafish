@@ -22,9 +22,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
-#include <deque>
 #include <iosfwd>
-#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -120,37 +118,27 @@ struct StateInfo {
     Value majorMaterial[COLOR_NB];
     i16   check10[COLOR_NB];
     int   rule60;
-    int   pliesFromNull;
+    u16   repWindow;
 
     // Not copied when making a move (will be recomputed anyhow)
-    Key        key;
-    Bitboard   checkersBB;
-    StateInfo* previous;
-    Bitboard   blockersForKing[COLOR_NB];
-    Bitboard   pinners[COLOR_NB];
-    Bitboard   checkSquares[PIECE_TYPE_NB];
-    Bitboard   threats[PIECE_TYPE_NB];
-    Piece      capturedPiece;
+    Key                           key;
+    Bitboard                      checkersBB;
+    Bitboard                      blockersForKing[COLOR_NB];
+    Bitboard                      pinners[COLOR_NB];
+    Bitboard                      checkSquares[PIECE_TYPE_NB];
+    Bitboard                      threats[PIECE_TYPE_NB];
+    Piece                         capturedPiece;
+    Move                          move;
+    std::array<u8, SQUARE_NB / 2> piecePlacement;
 
     // SkyRule historical move state reconstructed from the supplied custom binary.
-    // The three u16 masks occupy the padding that precedes Move in the stock layout:
-    // victims attacked by the move, identities of checking pieces, and identities of
-    // chasing pieces. They are filled lazily while rolling a repetition cycle back.
-    u16        skyVictims;
-    u16        skyCheckers;
-    u16        skyChasers;
-    Move       move;
-
-    // Helper used only to keep our stable idBoard synchronized on full undo.
-    int        skyCapturedId;
+    // The three u16 masks store, respectively: victims attacked by the move, identities
+    // of checking pieces, and identities of chasing pieces. They are filled lazily
+    // while rolling a repetition cycle back.
+    u16 skyVictims;
+    u16 skyCheckers;
+    u16 skyChasers;
 };
-
-
-// A list to keep track of the position states along the setup moves (from the
-// start position to the position just before the search starts). Needed by
-// 'draw by repetition' detection. Use a std::deque because pointers to
-// elements are not invalidated upon list resizing.
-using StateListPtr = std::unique_ptr<std::deque<StateInfo>>;
 
 // This error should be used whenever a position is suspected to be unsupported
 // by the engine. In particular positions that may cause hard errors like segmentation fault.
@@ -164,15 +152,13 @@ struct PositionSetError: std::runtime_error {
 // traversing the search tree.
 class Position {
    public:
-    static void init();
-
     Position()                           = default;
     Position(const Position&)            = delete;
     Position& operator=(const Position&) = delete;
 
     // FEN string input/output
-    std::optional<PositionSetError> set(const std::string& fenStr, StateInfo* si);
-    std::optional<PositionSetError> set(const Position& pos, StateInfo* si);
+    std::optional<PositionSetError> set(const std::string& fenStr);
+    std::optional<PositionSetError> set(const Position& pos);
     std::string                     fen() const;
 
     // Position representation
@@ -216,14 +202,11 @@ class Position {
     Piece captured_piece() const;
 
     // Doing and undoing moves
-    void do_move(Move m, StateInfo& newSt);
-    void do_move(Move                   m,
-                 StateInfo&             newSt,
-                 bool                   givesCheck,
-                 Dirties&               dirties,
-                 const SharedHistories* worker = nullptr);
+    void do_move(Move m);
+    void
+    do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* worker = nullptr);
     void undo_move(Move m);
-    void do_null_move(StateInfo& newSt);
+    void do_null_move();
     void undo_null_move();
 
     // Static Exchange Evaluation
@@ -250,12 +233,13 @@ class Position {
     bool  has_mate_threat(Depth d = -1);
     Value major_material(Color c) const;
     Value major_material() const;
+    int   rep_window() const;
 
     // Position consistency check, for debugging
     bool                            pos_is_ok() const;
     std::optional<PositionSetError> flip();
 
-    StateInfo* state() const;
+    void copy_state_infos(const Position& other);
 
     void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
     void remove_piece(Square s, DirtyThreats* const dts = nullptr);
@@ -271,16 +255,16 @@ class Position {
     template<bool ComputeRay = true>
     void update_piece_threats(Piece pc, bool putPiece, Square s, DirtyThreats* const dts);
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
-    std::pair<Piece, int> do_move(Move m);
-    void                  undo_move(Move m, Piece captured, int id = 0);
-    Value                 detect_chases(int d, int ply = 0);
-    void                  set_sky_info(int d);
-    Value                 detect_sky_cycle(int d, int ply = 0);
+    Piece do_move(Move m, int& id);
+    void  undo_move(Move m, Piece captured, int id = 0);
+    Value detect_chases(int d, int ply = 0);
+    void  set_sky_info(int d);
+    Value detect_sky_cycle(int d, int ply = 0);
     // The extra bitboard b masks out checkers that should be ignored (e.g. the
     // pre-existing checkers on our own king), so that we only flag moves that
     // create NEW attacks on the king. Shared by all chasing detectors.
-    bool                  chase_legal(Move m, Bitboard b = 0) const;
-    SkyChaseMap           sky_chased(Color c);
+    bool  chase_legal(Move m, Bitboard b = 0) const;
+    SkyChaseMap sky_chased(Color c);
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
 
@@ -289,11 +273,10 @@ class Position {
     std::array<Bitboard, PIECE_TYPE_NB> byTypeBB;
     std::array<Bitboard, COLOR_NB>      byColorBB;
 
-    int        pieceCount[PIECE_NB];
-    u64        midEncoding[COLOR_NB];
-    StateInfo* st;
-    int        gamePly;
-    Color      sideToMove;
+    int   pieceCount[PIECE_NB];
+    u64   midEncoding[COLOR_NB];
+    int   gamePly;
+    Color sideToMove;
 
     // Bloom filter for fast repetition filtering
     BloomFilter filter;
@@ -301,7 +284,10 @@ class Position {
     // Board for chasing detection
     int idBoard[SQUARE_NB];
 
-    Dirties scratchDirties;
+    Dirties    scratchDirties;
+    u16        stateIdx;
+    StateInfo* st;
+    StateInfo  stateInfos[MAX_HIST];
 };
 
 std::ostream& operator<<(std::ostream& os, const Position& pos);
@@ -392,17 +378,20 @@ inline Key Position::key() const { return adjust_key60(st->key); }
 
 template<bool AfterMove>
 inline Key Position::adjust_key60(Key k) const {
-    return (st->rule60 < (14 - AfterMove) ? k : k ^ make_key((st->rule60 - (14 - AfterMove)) / 8))
-         ^ (filter[k] ? make_key(14) : 0);
+    return (st->rule60 < (14 - AfterMove) ? k
+                                          : k ^ make_key((st->rule60 - (14 - AfterMove)) / 8) << 1)
+         ^ (filter[k] ? make_key(14) << 1 : 0);
 }
 
-inline Key Position::pawn_key() const { return st->pawnKey; }
+inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }
 
-inline Key Position::minor_piece_key() const { return st->minorPieceKey; }
+inline Key Position::minor_piece_key() const { return st->minorPieceKey ^ sideToMove; }
 
-inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c]; }
+inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c] ^ sideToMove; }
 
 inline Value Position::major_material(Color c) const { return st->majorMaterial[c]; }
+
+inline int Position::rep_window() const { return st->repWindow; }
 
 inline Value Position::major_material() const {
     return major_material(WHITE) + major_material(BLACK);
@@ -482,16 +471,14 @@ inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
         update_piece_threats<false>(pc, true, s, dts);
 }
 
-inline void Position::do_move(Move m, StateInfo& newSt) {
+inline void Position::do_move(Move m) {
     new (&scratchDirties.dirtyThreats) DirtyThreats;
-    do_move(m, newSt, gives_check(m), scratchDirties, nullptr);
+    do_move(m, gives_check(m), scratchDirties);
 }
 
-inline StateInfo* Position::state() const { return st; }
+inline std::optional<PositionSetError> Position::set(const Position& pos) {
 
-inline std::optional<PositionSetError> Position::set(const Position& pos, StateInfo* si) {
-
-    auto err = set(pos.fen(), si);
+    auto err = set(pos.fen());
 
     // Special cares for bloom filter
     std::memcpy(&filter, &pos.filter, sizeof(BloomFilter));

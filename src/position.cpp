@@ -61,8 +61,42 @@ int            rule60MaxPly    = 150;
 
 namespace Zobrist {
 
-Key psq[PIECE_NB][SQUARE_NB];
-Key side, noPawns;
+// constexpr-generated Zobrist constants
+struct Keys {
+    Key psq[PIECE_NB][SQUARE_NB];
+};
+
+constexpr Keys generate_keys() {
+    Keys k{};
+    u64  s    = 1070372;
+    auto next = [&s] {
+        s ^= s >> 12;
+        s ^= (s << 25) & 0xFFFFFFFFFFFFFFFFULL;
+        s ^= s >> 27;
+        return Key((s * 2685821657736338717ULL) & 0xFFFFFFFFFFFFFFFFULL);
+    };
+    for (Piece pc : {W_ROOK, W_ADVISOR, W_CANNON, W_PAWN, W_KNIGHT, W_BISHOP, W_KING, B_ROOK,
+                     B_ADVISOR, B_CANNON, B_PAWN, B_KNIGHT, B_BISHOP, B_KING})
+        for (Square sq = SQ_A0; sq <= SQ_I9; ++sq)
+            k.psq[pc][sq] = next() << 1;
+    return k;
+}
+
+constexpr Keys keys = generate_keys();
+
+constexpr auto& psq = keys.psq;
+// The least significant bit of keys is used to store the side to move.
+constexpr Key side = 1ULL;
+
+static_assert(
+  [] {
+      bool any = false;
+      for (auto& row : psq)
+          for (Key e : row)
+              any |= (e & 1ULL);
+      return !any;
+  }(),
+  "Least significant bit of psq keys must be zero");
 }
 
 namespace {
@@ -71,6 +105,23 @@ constexpr std::string_view PieceToChar(" RACPNBK racpnbk");
 
 static constexpr Piece Pieces[] = {W_ROOK, W_ADVISOR, W_CANNON, W_PAWN, W_KNIGHT, W_BISHOP, W_KING,
                                    B_ROOK, B_ADVISOR, B_CANNON, B_PAWN, B_KNIGHT, B_BISHOP, B_KING};
+
+// Pack pieces into nibbles: lower half of the board to even nibbles, upper half to odd nibbles
+inline std::array<u8, SQUARE_NB / 2> pack_pieces(const std::array<Piece, SQUARE_NB>& arr) {
+    std::array<u8, SQUARE_NB / 2> p;
+    int                           k = 0;
+    for (; k + 8 <= SQUARE_NB / 2; k += 8)
+    {
+        u64 a, b;
+        memcpy(&a, &arr[k], 8);
+        memcpy(&b, &arr[k + SQUARE_NB / 2], 8);
+        a |= b << 4;
+        memcpy(&p[k], &a, 8);
+    }
+    for (; k < SQUARE_NB / 2; ++k)
+        p[k] = u8(arr[k]) | (u8(arr[k + SQUARE_NB / 2]) << 4);
+    return p;
+}
 }  // namespace
 
 // Returns an ASCII representation of the position
@@ -100,24 +151,10 @@ std::ostream& operator<<(std::ostream& os, const Position& pos) {
 }
 
 
-// Initializes at startup the various arrays used to compute hash keys
-void Position::init() {
-
-    PRNG rng(1070372);
-
-    for (Piece pc : Pieces)
-        for (Square s = SQ_A0; s <= SQ_I9; ++s)
-            Zobrist::psq[pc][s] = rng.rand<Key>();
-
-    Zobrist::side    = rng.rand<Key>();
-    Zobrist::noPawns = rng.rand<Key>();
-}
-
-
 // Initializes the position object with the given FEN string.
 // The FEN string is strictly validated; if it is invalid or inconsistent,
 // a PositionSetError describing the problem is returned, otherwise std::nullopt.
-std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* si) {
+std::optional<PositionSetError> Position::set(const string& fenStr) {
     /*
    A FEN string defines a particular position using only the ASCII character set.
 
@@ -144,10 +181,9 @@ std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* s
 
     unsigned char      token;
     std::istringstream ss(fenStr);
-
     std::memset(reinterpret_cast<char*>(this), 0, sizeof(Position));
-    std::memset(si, 0, sizeof(StateInfo));
-    st = si;
+
+    st = &stateInfos[stateIdx];
 
     midEncoding[WHITE] = midEncoding[BLACK] = Eval::NNUE::Features::K6H4::BalanceEncoding;
 
@@ -326,10 +362,10 @@ void Position::compute_threats() const {
 // The function is only used when a new position is set up
 void Position::set_state() const {
 
-    st->key               = 0;
-    st->minorPieceKey     = 0;
-    st->nonPawnKey[WHITE] = st->nonPawnKey[BLACK] = 0;
-    st->pawnKey                                   = Zobrist::noPawns;
+    st->key               = sideToMove;
+    st->minorPieceKey     = 0ULL;
+    st->nonPawnKey[WHITE] = st->nonPawnKey[BLACK] = 0ULL;
+    st->pawnKey                                   = 0ULL;
     st->majorMaterial[WHITE] = st->majorMaterial[BLACK] = VALUE_ZERO;
     st->checkersBB = checkers_to(~sideToMove, king_square(sideToMove));
     st->move       = Move::none();
@@ -359,8 +395,7 @@ void Position::set_state() const {
         }
     }
 
-    if (sideToMove == BLACK)
-        st->key ^= Zobrist::side;
+    st->piecePlacement = pack_pieces(board);
 }
 
 
@@ -549,38 +584,38 @@ bool Position::gives_check(Move m) const {
 // moves should be filtered out before this function is called.
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched.
-void Position::do_move(
-  Move m, StateInfo& newSt, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
 
     using namespace Eval::NNUE;
 
     assert(m.is_ok());
-    assert(&newSt != st);
 
     // Update the bloom filter
     ++filter[st->key];
 
-    Key k = st->key ^ Zobrist::side;
+    StateInfo* previousSt = st;
+    stateIdx              = (stateIdx + 1) & (MAX_HIST - 1);
+    st                    = &stateInfos[stateIdx];
 
     // Copy some fields of the old state to our new StateInfo object except the
-    // ones which are going to be recalculated from scratch anyway and then switch
-    // our state pointer to point to the new (ready to be updated) state.
-    std::memcpy(&newSt, st, offsetof(StateInfo, key));
-    newSt.previous = st;
-    st             = &newSt;
-    st->move       = m;
+    // ones which are going to be recalculated from scratch anyway
+    std::memcpy(st, previousSt, offsetof(StateInfo, key));
+    st->move = m;
+
+    Key k = previousSt->key ^ Zobrist::side;
 
     // Increment ply counters. Clamp to 10 checks for each side in rule 60
     // In particular, rule60 will be reset to zero later on in case of a capture.
     ++gamePly;
     if (!givesCheck || ++st->check10[sideToMove] <= 10)
     {
-        if (st->check10[~sideToMove] > 10 && st->previous->checkersBB)
+        if (st->check10[~sideToMove] > 10 && previousSt->checkersBB)
             ++st->check10[~sideToMove];
         else
             ++st->rule60;
     }
-    ++st->pliesFromNull;
+    // States further back may have been overwritten by a deeper search
+    st->repWindow = std::min(st->repWindow + 1, MAX_HIST - MAX_PLY - 10 - 1);
 
     auto& dts = dirties.dirtyThreats;
     auto& dp  = dirties.dirtyPiece;
@@ -628,7 +663,7 @@ void Position::do_move(
         k ^= Zobrist::psq[captured][capsq];
 
         // Reset rule 60 counter
-        st->check10[WHITE] = st->check10[BLACK] = st->rule60 = 0;
+        st->check10[WHITE] = st->check10[BLACK] = st->rule60 = st->repWindow = 0;
     }
     else
         dp.remove_sq = SQ_NONE;
@@ -678,6 +713,8 @@ void Position::do_move(
     // Update king attacks used for fast check detection
     set_extra_bitboards();
 
+    st->piecePlacement = pack_pieces(board);
+
     assert(pos_is_ok());
 
     assert(dp.pc != NO_PIECE);
@@ -710,7 +747,8 @@ void Position::undo_move(Move m) {
     }
 
     // Finally point our state pointer back to the previous state
-    st = st->previous;
+    stateIdx = (stateIdx - 1) & (MAX_HIST - 1);
+    st       = &stateInfos[stateIdx];
     --gamePly;
 
     // Update the bloom filter
@@ -901,22 +939,25 @@ Key Position::prefetch_key(Move m) const {
 
 // Used to do a "null move": it flips
 // the side to move without executing any move on the board.
-void Position::do_null_move(StateInfo& newSt) {
+void Position::do_null_move() {
 
     assert(!checkers());
-    assert(&newSt != st);
 
     // Update the bloom filter
     ++filter[st->key];
 
-    std::memcpy(&newSt, st, sizeof(StateInfo));
+    StateInfo* previousSt = st;
+    stateIdx              = (stateIdx + 1) & (MAX_HIST - 1);
+    st                    = &stateInfos[stateIdx];
 
-    newSt.previous = st;
-    st             = &newSt;
+    // Remaining fields are recomputed, invalidated or overwritten below.
+    std::memcpy(st, previousSt, offsetof(StateInfo, blockersForKing));
+    st->piecePlacement = previousSt->piecePlacement;
+    st->move           = previousSt->move;
 
     st->key ^= Zobrist::side;
 
-    st->pliesFromNull = 0;
+    st->repWindow = 0;
 
     st->capturedPiece = NO_PIECE;
 
@@ -933,7 +974,8 @@ void Position::undo_null_move() {
 
     assert(!checkers());
 
-    st         = st->previous;
+    stateIdx   = (stateIdx - 1) & (MAX_HIST - 1);
+    st         = &stateInfos[stateIdx];
     sideToMove = ~sideToMove;
 
     // Update the bloom filter
@@ -1066,16 +1108,16 @@ bool Position::see_ge(Move m, int threshold) const {
 
 
 // A lighter version of do_move(), used in chasing detection
-std::pair<Piece, int> Position::do_move(Move m) {
+Piece Position::do_move(Move m, int& id) {
 
     assert(capture(m));
 
     Square from     = m.from_sq();
     Square to       = m.to_sq();
     Piece  captured = piece_on(to);
-    int    id       = idBoard[to];
 
     // Update id board
+    id            = idBoard[to];
     idBoard[to]   = idBoard[from];
     idBoard[from] = 0;
 
@@ -1085,7 +1127,7 @@ std::pair<Piece, int> Position::do_move(Move m) {
 
     sideToMove = ~sideToMove;
 
-    return {captured, id};
+    return captured;
 }
 
 
@@ -1186,9 +1228,10 @@ SkyChaseMap Position::sky_chased(Color c) {
             if (!chase_legal(m, checkUs))
                 continue;
 
-            bool trueChase             = true;
-            const auto [captured, id] = do_move(m);
-            Bitboard recaptures        = attackers_to(to) & pieces(sideToMove);
+            bool trueChase = true;
+            int  id;
+            Piece captured   = do_move(m, id);
+            Bitboard recaptures = attackers_to(to) & pieces(sideToMove);
             while (recaptures)
             {
                 Square sq = pop_lsb(recaptures);
@@ -1283,9 +1326,10 @@ ChaseMap Position::chased(Color c) {
 
             if (chase_legal(m, checkUs))
             {
-                bool trueChase             = true;
-                const auto& [captured, id] = do_move(m);
-                Bitboard recaptures        = attackers_to(to) & pieces(sideToMove);
+                bool trueChase = true;
+                int  id;
+                Piece captured   = do_move(m, id);
+                Bitboard recaptures = attackers_to(to) & pieces(sideToMove);
                 while (recaptures)
                 {
                     Square s = pop_lsb(recaptures);
@@ -1378,7 +1422,9 @@ void Position::set_sky_info(int d) {
         if (board[sq] != NO_PIECE)
             idBoard[sq] = color_of(board[sq]) == WHITE ? whiteId++ : blackId++;
 
-    for (int i = 0; i < d && st && st->previous; ++i)
+    // The caller guarantees d never crosses a capture or a null move (d is bounded by
+    // the repetition window), so the ring buffer always holds the states walked here.
+    for (int i = 0; i < d; ++i)
     {
         StateInfo* cur = st;
         if (cur->capturedPiece != NO_PIECE)
@@ -1404,7 +1450,7 @@ void Position::set_sky_info(int d) {
             }
 
             undo_move(cur->move, cur->capturedPiece, 0);
-            st = cur->previous;
+            st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
             continue;
         }
 
@@ -1412,7 +1458,7 @@ void Position::set_sky_info(int d) {
         // executable short-circuits that detector when the independent Sky flag is enabled.
         SkyChaseMap after = sky_chased(mover);
         undo_move(cur->move, cur->capturedPiece, 0);
-        st = cur->previous;
+        st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
         SkyChaseMap before = sky_chased(mover);
         SkyChaseMap exact  = after.exact_diff(before);
         cur->skyVictims = exact.victims();
@@ -1438,13 +1484,23 @@ Value Position::detect_sky_cycle(int d, int ply) {
     Position deepRollback;
     std::memcpy((void*) &deepRollback, (const void*) this, offsetof(Position, filter));
     std::memcpy((void*) deepRollback.idBoard, (const void*) idBoard, sizeof(idBoard));
+    // The repetition history lives in an in-object ring buffer that the prefix copy
+    // above does not cover (stateIdx/st/stateInfos all follow `filter`): replicate it
+    // and re-point the copy's st at its own buffer so the rollback is fully private.
+    deepRollback.stateIdx = stateIdx;
+    std::memcpy((void*) deepRollback.stateInfos, (const void*) stateInfos,
+                sizeof(stateInfos));
+    deepRollback.st = &deepRollback.stateInfos[deepRollback.stateIdx];
 
     set_sky_info(d);
 
-    std::vector<StateInfo*> q;
+    // stateIdx is not touched by the rollback above (only st moves), so the ring
+    // buffer can be walked by index, anchored at the entry position.
+    std::vector<const StateInfo*> q;
     q.reserve(d);
-    for (StateInfo* p = start; p && p->previous && int(q.size()) < d; p = p->previous)
+    for (int i = 0; i < d; ++i)
     {
+        const StateInfo* p = &stateInfos[(stateIdx - i) & (MAX_HIST - 1)];
         if (p->capturedPiece != NO_PIECE)
             break;
         q.push_back(p);
@@ -1452,16 +1508,19 @@ Value Position::detect_sky_cycle(int d, int ply) {
     if (int(q.size()) < d)
         return VALUE_DRAW;
 
-    std::vector<StateInfo*> deepQ;
-    auto ensure_deep_history = [&]() -> const std::vector<StateInfo*>& {
+    std::vector<const StateInfo*> deepQ;
+    auto ensure_deep_history = [&]() -> const std::vector<const StateInfo*>& {
         if (!deepQ.empty())
             return deepQ;
-        const int historyDepth = std::min(start->pliesFromNull, 128);
+        const int historyDepth = std::min<int>(start->repWindow, 128);
         deepRollback.set_sky_info(std::max(d, historyDepth));
         deepQ.reserve(historyDepth);
-        for (StateInfo* p = start; p && p->previous && int(deepQ.size()) < historyDepth;
-             p = p->previous)
+        // The deep walk reads the sky info filled by deepRollback's own rollback,
+        // so it must traverse deepRollback's private ring buffer.
+        for (int i = 0; i < historyDepth; ++i)
         {
+            const StateInfo* p =
+              &deepRollback.stateInfos[(deepRollback.stateIdx - i) & (MAX_HIST - 1)];
             if (p->capturedPiece != NO_PIECE)
                 break;
             deepQ.push_back(p);
@@ -1559,7 +1618,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
         bool oldestWasCheck = false;
         for (int i = parity; i < int(hist.size()); i += 2)
         {
-            StateInfo* x = hist[i];
+            const StateInfo* x = hist[i];
             if (checked(x))
             {
                 identities |= x->skyCheckers;
@@ -1601,7 +1660,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
         u16 identities = 0;
         for (int i = side == AColor ? 0 : 1; i < int(hist.size()); i += 2)
         {
-            StateInfo* x = hist[i];
+            const StateInfo* x = hist[i];
             if (checked(x))
                 identities |= x->skyCheckers;
             else
@@ -1662,13 +1721,13 @@ Value Position::detect_chases(int d, int ply) {
                 if (!chase[sideToMove])
                     break;
                 undo_move(st->move, st->capturedPiece);
-                st = st->previous;
+                st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
             }
             else
             {
                 u16 after = u16(chased(~sideToMove));
                 undo_move(st->move, st->capturedPiece);
-                st = st->previous;
+                st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
                 chase[sideToMove] &= after & ~u16(chased(sideToMove));
             }
         }
@@ -1698,7 +1757,7 @@ Value Position::detect_chases(int d, int ply) {
             if (!chase[sideToMove])
                 break;
             undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
         }
         else if (st->checkersBB
                  || (chineseRule && RuleConfig::mateThreatDepth > 0 && has_mate_threat()))
@@ -1707,7 +1766,7 @@ Value Position::detect_chases(int d, int ply) {
             chase[~sideToMove] &= chineseLike ? 0xFFFF : 0;
             rooks[~sideToMove] = 0;
             undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
         }
         else
         {
@@ -1730,7 +1789,7 @@ Value Position::detect_chases(int d, int ply) {
             }
 
             undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            st = &stateInfos[(stateIdx - i - 1) & (MAX_HIST - 1)];
 
             // ChaseMap diff (victim, attacker): newly created chase pairs for this move.
             // operator& is an in-place set difference; the (void) cast keeps the side effect
@@ -1773,6 +1832,12 @@ bool Position::rule_judge(Value& result, int ply) {
     using RR = RuleConfig::RepetitionRule;
     using DR = RuleConfig::DrawRule;
 
+    // Ring-buffer accessor: the state d plies before the current one. The caller
+    // guarantees d stays within the valid repetition window.
+    const auto previous = [this](int d) -> const StateInfo& {
+        return stateInfos[(stateIdx - d) & (MAX_HIST - 1)];
+    };
+
     auto apply_draw_rule = [&](bool repetition) {
         if (result != VALUE_DRAW)
             return;
@@ -1791,23 +1856,24 @@ bool Position::rule_judge(Value& result, int ply) {
 
     // Restore rule 60 by adding back the checks. Captures/null moves still bound the
     // repetition history even when the natural-move draw itself is disabled.
+    // repWindow replaces the old pliesFromNull as the structural history bound.
     int end = std::min(st->rule60 + std::max(0, st->check10[WHITE] - 10)
                          + std::max(0, st->check10[BLACK] - 10),
-                       st->pliesFromNull);
+                       st->repWindow);
 
     if (end >= 4 && filter[st->key] >= 1)
     {
-        int        cnt       = 0;
-        StateInfo* stp       = st->previous->previous;
-        bool       checkThem = st->checkersBB && stp->checkersBB;
-        bool       checkUs   = st->previous->checkersBB && stp->previous->checkersBB;
+        int  cnt       = 0;
+        bool checkThem = st->checkersBB && previous(2).checkersBB;
+        bool checkUs   = previous(1).checkersBB && previous(3).checkersBB;
 
         for (int i = 4; i <= end; i += 2)
         {
-            stp = stp->previous->previous;
+            const StateInfo* stp = &previous(i);
             checkThem &= bool(stp->checkersBB);
 
-            if (stp->key == st->key)
+            // Keys are truncated, so also verify the piece placement exactly.
+            if (stp->key == st->key && stp->piecePlacement == st->piecePlacement)
             {
                 ++cnt;
 
@@ -1825,6 +1891,14 @@ bool Position::rule_judge(Value& result, int ply) {
                         Position rollback;
                         memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
                         memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
+                        // The repetition history lives in an in-object ring buffer that the
+                        // prefix copy does not cover (stateIdx/st/stateInfos follow `filter`):
+                        // replicate it and re-point the copy's st so the rollback walks a
+                        // fully private state chain.
+                        rollback.stateIdx = stateIdx;
+                        memcpy((void*) rollback.stateInfos, (const void*) stateInfos,
+                               sizeof(stateInfos));
+                        rollback.st = &rollback.stateInfos[rollback.stateIdx];
                         result = RuleConfig::repetitionRule == RR::SKY
                                ? rollback.detect_sky_cycle(i, ply)
                                : rollback.detect_chases(i, ply);
@@ -1851,22 +1925,26 @@ bool Position::rule_judge(Value& result, int ply) {
                     if (filter[st->key] <= 1)
                     {
                         const int maxPly = std::max(1, RuleConfig::rule60MaxPly);
-                        if (st->rule60 < maxPly && st->previous->key == stp->previous->key)
+                        // Not exceeding the rule-60 threshold and having the same previous
+                        // step avoids misjudging a mate that only shows up at this fold.
+                        if (st->rule60 < maxPly && previous(1).key == previous(i + 1).key
+                            && previous(1).piecePlacement == previous(i + 1).piecePlacement)
                         {
-                            StateInfo* prev = st->previous;
-                            while ((prev = prev->previous) != stp)
-                                if (filter[prev->key] > 1)
-                                    break;
-                            if (prev == stp)
+                            // Even if we enter this loop again, it will not lead to a 3-fold
+                            int j = 2;
+                            while (j < i && filter[previous(j).key] <= 1)
+                                ++j;
+                            if (j == i)
                                 return true;
                         }
+                        // We know there can't be another fold
                         break;
                     }
                 }
             }
 
             if (i + 1 <= end)
-                checkUs &= bool(stp->previous->checkersBB);
+                checkUs &= bool(previous(i + 1).checkersBB);
         }
     }
 
@@ -1929,8 +2007,7 @@ bool Position::rule_judge(Value& result, int ply) {
                 }
                 for (const auto& move : moves)
                 {
-                    StateInfo tempSt;
-                    do_move(move, tempSt);
+                    do_move(move);
                     bool mate = MoveList<ALL>(*this).size() == 0;
                     undo_move(move);
                     if (mate)
@@ -1978,7 +2055,13 @@ std::optional<PositionSetError> Position::flip() {
     std::getline(ss, token);  // Half and full moves
     f += token;
 
-    return set(f, st);
+    return set(f);
+}
+
+void Position::copy_state_infos(const Position& other) {
+    std::memcpy(stateInfos, other.stateInfos, sizeof(stateInfos));
+    stateIdx = other.stateIdx;
+    st       = &stateInfos[stateIdx];
 }
 
 
@@ -2004,8 +2087,8 @@ bool Position::pos_is_ok() const {
         assert(0 && "pos_is_ok: Bitboards");
 
     for (PieceType p1 = PAWN; p1 <= KING; ++p1)
-        for (PieceType p2 = PAWN; p2 <= KING; ++p2)
-            if (p1 != p2 && (pieces(p1) & pieces(p2)))
+        for (PieceType p2 = PieceType(p1 + 1); p2 <= KING; ++p2)
+            if (pieces(p1) & pieces(p2))
                 assert(0 && "pos_is_ok: Bitboards");
 
     for (Piece pc : Pieces)

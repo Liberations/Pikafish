@@ -19,6 +19,7 @@
 #ifndef UCI_H_INCLUDED
 #define UCI_H_INCLUDED
 
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -75,6 +76,7 @@ class UCIEngine {
     // commands fail soft and keep the previous position.
     void position(std::istringstream& is, bool batch = false);
     void setoption(std::istringstream& is);
+    void apply_idle(const std::function<void()>& mutate);
     u64  perft(const Search::LimitsType&);
 
     static void on_update_no_moves(const Engine::InfoShort& info);
