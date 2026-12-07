@@ -1371,8 +1371,9 @@ bool Position::has_mate_threat(Depth d) {
 
     if (d == -1)
     {
-        StateInfo nullSt;
-        do_null_move(nullSt);
+        // The ring-buffer do_null_move() advances st internally, so no caller-side
+        // StateInfo is needed any more.
+        do_null_move();
         bool mateThreat = has_mate_threat(0);
         undo_null_move();
         return mateThreat;
@@ -1381,18 +1382,17 @@ bool Position::has_mate_threat(Depth d) {
     if (d >= RuleConfig::mateThreatDepth)
         return false;
 
-    StateInfo tempSt[2];
     for (const auto& check : MoveList<ALL>(*this))
     {
         if (!gives_check(check))
             continue;
 
-        do_move(check, tempSt[0]);
+        do_move(check);
         bool solvable = false;
 
         for (const auto& evasion : MoveList<ALL>(*this))
         {
-            do_move(evasion, tempSt[1]);
+            do_move(evasion);
             solvable = !has_mate_threat(d + 1);
             undo_move(evasion);
             if (solvable)
@@ -1859,7 +1859,7 @@ bool Position::rule_judge(Value& result, int ply) {
     // repWindow replaces the old pliesFromNull as the structural history bound.
     int end = std::min(st->rule60 + std::max(0, st->check10[WHITE] - 10)
                          + std::max(0, st->check10[BLACK] - 10),
-                       st->repWindow);
+                       int(st->repWindow));
 
     if (end >= 4 && filter[st->key] >= 1)
     {
